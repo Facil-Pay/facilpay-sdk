@@ -1,17 +1,9 @@
 import { FacilPaySignatureVerificationError } from '../errors';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
 import type {
-  DisputeOpenedEvent,
   FacilPayEvent,
-  PaymentCompletedEvent,
-  PaymentCreatedEvent,
-  PaymentExpiredEvent,
-  PaymentFailedEvent,
-  PaymentSplitProcessedEvent,
-  RefundIssuedEvent,
-  TestEvent,
-  TransactionMultisigCompletedEvent,
-  TransactionMultisigRequiredEvent,
+  WebhookEnvelope,
+  WebhookEventCatalog,
   WebhookEventType,
 } from './events';
 
@@ -20,23 +12,15 @@ import type {
 // ---------------------------------------------------------------------------
 
 /**
- * Map from every {@link WebhookEventType} to the event object it carries.
- * Used to infer the correct handler signature per key.
+ * Map from every event in {@link WebhookEventCatalog} to the delivery envelope
+ * it carries. Derived from the catalog, so adding an event there automatically
+ * gives it a typed handler and the two cannot drift apart.
  *
  * @internal
  */
-export interface WebhookEventMap {
-  'payment.created': PaymentCreatedEvent;
-  'payment.completed': PaymentCompletedEvent;
-  'payment.failed': PaymentFailedEvent;
-  'payment.expired': PaymentExpiredEvent;
-  'payment.split_processed': PaymentSplitProcessedEvent;
-  'refund.issued': RefundIssuedEvent;
-  'dispute.opened': DisputeOpenedEvent;
-  'transaction.multisig_required': TransactionMultisigRequiredEvent;
-  'transaction.multisig_completed': TransactionMultisigCompletedEvent;
-  test: TestEvent;
-}
+export type WebhookEventMap = {
+  [K in keyof WebhookEventCatalog]: WebhookEnvelope<K, WebhookEventCatalog[K]>;
+};
 
 /** An async or sync handler for a specific event type. */
 export type WebhookEventHandler<K extends WebhookEventType> = (
