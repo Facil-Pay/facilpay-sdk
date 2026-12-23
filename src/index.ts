@@ -89,6 +89,9 @@ export type {
   ExpressRequest,
   ExpressResponse,
   NextFunction,
+  FastifyWebhookHandler,
+  FastifyRequest,
+  FastifyReply,
 } from './webhooks/handler';
 export type {
   DisputeClosedEvent,
@@ -102,6 +105,10 @@ export type {
   PaymentCreatedEvent,
   PaymentExpiredEvent,
   PaymentFailedEvent,
+  PaymentLink as WebhookPaymentLink,
+  PaymentLinkCreatedEvent,
+  PaymentLinkExpiredEvent,
+  PaymentLinkPaidEvent,
   PaymentSplitProcessedEvent,
   RecurringPaymentCancelledEvent,
   RecurringPaymentChargedEvent,

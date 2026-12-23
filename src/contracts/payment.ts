@@ -2,7 +2,6 @@ import {
   Account,
   Address,
   Contract,
-  Networks,
   SorobanRpc,
   Transaction,
   TransactionBuilder,
@@ -10,6 +9,13 @@ import {
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
+
+import {
+  createRpcServer,
+  resolveNetworkPassphrase,
+  resolveRpcUrl,
+  type FacilPayNetwork,
+} from './network';
 
 /**
  * FacilPay payment contract bindings.
@@ -21,7 +27,7 @@ import {
  * 7 decimals of precision, so `1_0000000n` equals `1.0` token.
  */
 
-export type FacilPayNetwork = 'mainnet' | 'testnet' | 'futurenet' | 'local';
+export type { FacilPayNetwork } from './network';
 
 export interface ContractBuildOptions {
   /** Transaction fee in stroops. Defaults to '100'. */
@@ -40,8 +46,11 @@ export interface PaymentContractOptions extends ContractBuildOptions {
   contractId: string;
   /** Target network. */
   network: FacilPayNetwork;
-  /** Soroban RPC endpoint. */
-  rpcUrl: string;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet`.
+   */
+  rpcUrl?: string;
   /** Optional network passphrase override (defaults derived from `network`). */
   networkPassphrase?: string;
 }

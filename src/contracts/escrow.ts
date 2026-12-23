@@ -20,8 +20,17 @@ import type { ContractEvent, ContractEventOptions } from './events';
 
 export interface EscrowContractOptions extends ContractBuildOptions {
   contractId: string;
+  /** Target network. Defaults to `testnet`. */
   network?: FacilPayNetwork;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet` unless `server`
+   * is given.
+   */
   rpcUrl?: string;
+  /** Optional network passphrase override (defaults derived from `network`). */
+  networkPassphrase?: string;
+  /** Pre-configured Soroban RPC client. Takes precedence over `rpcUrl`. */
   server?: SorobanRpc.Server;
   /** Optional network passphrase override (defaults derived from `network`). */
   networkPassphrase?: string;

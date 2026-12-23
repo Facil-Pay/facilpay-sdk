@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { createWebhookHandler } from './handler';
+import { createWebhookHandler, type FastifyReply } from './handler';
 import { generateTestHeader } from './verify';
 import { MemoryWebhookEventStore, type WebhookEventStore } from './store';
 import type { FacilPayEvent, PaymentCompletedEvent, RefundIssuedEvent } from './events';

@@ -2,7 +2,6 @@ import {
   Account,
   Address,
   Contract,
-  Networks,
   SorobanRpc,
   Transaction,
   TransactionBuilder,
@@ -11,6 +10,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 
+import { createRpcServer, resolveNetworkPassphrase, resolveRpcUrl } from './network';
 import { FacilPayContractError, type FacilPayNetwork, type SubmitResult } from './payment';
 import { subscribeToContractEvents } from './events';
 import { ContractSigningError } from './signer';
@@ -41,8 +41,11 @@ export interface RefundContractOptions extends ContractBuildOptions {
   contractId: string;
   /** Target network. */
   network: FacilPayNetwork;
-  /** Soroban RPC endpoint. */
-  rpcUrl: string;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet`.
+   */
+  rpcUrl?: string;
   /** Optional network passphrase override (defaults derived from `network`). */
   networkPassphrase?: string;
 }
@@ -75,13 +78,6 @@ export interface RejectRefundParams {
   refundId: bigint;
   merchant: string;
 }
-
-const NETWORK_PASSPHRASES: Record<FacilPayNetwork, string> = {
-  mainnet: Networks.PUBLIC,
-  testnet: Networks.TESTNET,
-  futurenet: Networks.FUTURENET,
-  local: Networks.STANDALONE,
-};
 
 function toI128(value: bigint): xdr.ScVal {
   return nativeToScVal(value, { type: 'i128' });
