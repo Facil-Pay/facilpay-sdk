@@ -321,20 +321,19 @@ export class Payments {
   }
 
   /**
-   * Generate an invoice for a payment.
+   * Retrieve the invoice of a payment.
    *
-   * `POST /v1/payments/:id/invoice`
+   * `GET /v1/payments/:id/invoice`
    *
    * @param id - Payment id.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
-   * @returns The generated invoice.
+   * @returns The invoice.
    * @throws {FacilPayAPIError} When the payment does not exist (`404`) or the API rejects the request.
    * @throws {FacilPayConnectionError} When the API cannot be reached or the request times out.
    */
   invoice(id: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
-    return this.http.post<PaymentInvoice>(
+    return this.http.get<PaymentInvoice>(
       `/v1/payments/${encodeURIComponent(id)}/invoice`,
-      {},
       withTestMode(options),
     );
   }
@@ -342,7 +341,7 @@ export class Payments {
   /**
    * Retrieve a public invoice by token.
    *
-   * `GET /v1/payments/invoices/:token`
+   * `GET /v1/payments/invoice/:token`
    *
    * @param token - Public invoice token.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
@@ -352,7 +351,7 @@ export class Payments {
    */
   publicInvoice(token: string, options?: PaymentsRequestOptions): Promise<PaymentInvoice> {
     return this.http.get<PaymentInvoice>(
-      `/v1/payments/invoices/${encodeURIComponent(token)}`,
+      `/v1/payments/invoice/${encodeURIComponent(token)}`,
       withTestMode(options),
     );
   }
@@ -386,7 +385,7 @@ export class Payments {
   /**
    * Retrieve the QR code of a payment.
    *
-   * `GET /v1/payments/:id/qr-code`
+   * `GET /v1/payments/:id/qr`
    *
    * @param id - Payment id.
    * @param options - Per-request options; set `testMode: true` to send `x-test-mode: true`.
@@ -400,7 +399,7 @@ export class Payments {
     options?: PaymentsRequestOptions,
   ): Promise<ArrayBuffer> {
     return this.http.get<ArrayBuffer>(
-      `/v1/payments/${encodeURIComponent(id)}/qr-code`,
+      `/v1/payments/${encodeURIComponent(id)}/qr`,
       qrOptions ? { ...withTestMode(options), params: { ...qrOptions } } : withTestMode(options),
     );
   }
