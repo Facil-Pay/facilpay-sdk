@@ -1,6 +1,7 @@
 import { FacilPaySignatureVerificationError } from '../errors';
 import type { StringMetadata } from '../types';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
+import type { WebhookEventStore } from './store';
 import type {
   DisputeOpenedEvent,
   DisputeClosedEvent,
@@ -101,6 +102,8 @@ export interface WebhookHandlerOptions<
   on: WebhookHandlerMap<TMeta>;
 }
 
+type DispatchOutcome = 'bad_signature' | 'ok' | 'duplicate' | 'handler_error';
+
 // ---------------------------------------------------------------------------
 // Shared verification + dispatch
 // ---------------------------------------------------------------------------
@@ -130,12 +133,36 @@ async function verifyAndDispatch<TMeta extends StringMetadata<TMeta>>(
   const handler = options.on[event.type as WebhookEventType] as
     WebhookEventHandler<WebhookEventType, TMeta> | undefined;
 
-  if (handler) {
+  if (!handler) {
+    return 'ok';
+  }
+
+  const store = options.store;
+  const eventId = typeof event.id === 'string' && event.id.length > 0 ? event.id : undefined;
+  if (store && eventId) {
+    let claimed: boolean;
     try {
-      await handler(event as never);
+      claimed = await store.claim(eventId);
     } catch {
+      // The store is unavailable: answer 500 so the delivery is retried later.
       return 'handler_error';
     }
+    if (!claimed) {
+      return 'duplicate';
+    }
+  }
+
+  try {
+    await handler(event as never);
+  } catch {
+    if (store && eventId) {
+      try {
+        await store.release(eventId);
+      } catch {
+        // Nothing more to do: the handler error is what gets reported.
+      }
+    }
+    return 'handler_error';
   }
 
   return 'ok';
@@ -158,6 +185,8 @@ export type FetchWebhookHandler = (request: Request) => Promise<Response>;
  * - Returns `400` when the signature is wrong or the payload was tampered with.
  * - Returns `500` when your handler throws.
  * - Returns `200 { received: true }` on success.
+ * - Returns `200 { received: true, duplicate: true }` without calling your
+ *   handler when `store` already holds the event ID.
  *
  * @example Next.js App Router (`app/api/webhooks/facilpay/route.ts`):
  * ```ts
@@ -214,7 +243,7 @@ export type ExpressWebhookHandler = (
  *
  * - Returns `400` on a missing or invalid signature.
  * - Returns `500` when your handler throws.
- * - Returns `200` on success.
+ * - Returns `200` on success, and for a duplicate when `store` is set.
  *
  * @example
  * ```ts
@@ -260,6 +289,8 @@ export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Recor
         return Response.json({ error: 'Invalid webhook signature.' }, { status: 400 });
       case 'handler_error':
         return Response.json({ error: 'Internal server error.' }, { status: 500 });
+      case 'duplicate':
+        return Response.json({ received: true, duplicate: true }, { status: 200 });
       default:
         return Response.json({ received: true }, { status: 200 });
     }
@@ -301,6 +332,9 @@ createWebhookHandler.express = function expressAdapter<
         return;
       case 'handler_error':
         res.status(500).json({ error: 'Internal server error.' });
+        return;
+      case 'duplicate':
+        res.status(200).json({ received: true, duplicate: true });
         return;
       default:
         res.status(200).json({ received: true });
