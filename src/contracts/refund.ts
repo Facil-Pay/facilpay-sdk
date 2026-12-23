@@ -2,7 +2,6 @@ import {
   Account,
   Address,
   Contract,
-  Networks,
   SorobanRpc,
   Transaction,
   TransactionBuilder,
@@ -11,6 +10,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 
+import { createRpcServer, resolveNetworkPassphrase, resolveRpcUrl } from './network';
 import { FacilPayContractError, type FacilPayNetwork, type SubmitResult } from './payment';
 
 /**
@@ -37,8 +37,11 @@ export interface RefundContractOptions {
   contractId: string;
   /** Target network. */
   network: FacilPayNetwork;
-  /** Soroban RPC endpoint. */
-  rpcUrl: string;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet`.
+   */
+  rpcUrl?: string;
   /** Optional network passphrase override (defaults derived from `network`). */
   networkPassphrase?: string;
 }
@@ -71,13 +74,6 @@ export interface RejectRefundParams {
   refundId: bigint;
   merchant: string;
 }
-
-const NETWORK_PASSPHRASES: Record<FacilPayNetwork, string> = {
-  mainnet: Networks.PUBLIC,
-  testnet: Networks.TESTNET,
-  futurenet: Networks.FUTURENET,
-  local: Networks.STANDALONE,
-};
 
 function toI128(value: bigint): xdr.ScVal {
   return nativeToScVal(value, { type: 'i128' });
@@ -117,9 +113,9 @@ export class RefundContract {
   constructor(options: RefundContractOptions) {
     this.contractId = options.contractId;
     this.network = options.network;
-    this.rpcUrl = options.rpcUrl;
-    this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
-    this.server = new SorobanRpc.Server(this.rpcUrl);
+    this.rpcUrl = resolveRpcUrl(options.network, options.rpcUrl);
+    this.networkPassphrase = resolveNetworkPassphrase(options.network, options.networkPassphrase);
+    this.server = createRpcServer(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
 

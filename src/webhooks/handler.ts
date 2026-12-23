@@ -1,17 +1,9 @@
 import { FacilPaySignatureVerificationError } from '../errors';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
 import type {
-  DisputeOpenedEvent,
   FacilPayEvent,
-  PaymentCompletedEvent,
-  PaymentCreatedEvent,
-  PaymentExpiredEvent,
-  PaymentFailedEvent,
-  PaymentSplitProcessedEvent,
-  RefundIssuedEvent,
-  TestEvent,
-  TransactionMultisigCompletedEvent,
-  TransactionMultisigRequiredEvent,
+  WebhookEnvelope,
+  WebhookEventCatalog,
   WebhookEventType,
 } from './events';
 
@@ -21,22 +13,14 @@ import type {
 
 /**
  * Map from every {@link WebhookEventType} to the event object it carries.
- * Used to infer the correct handler signature per key.
+ * Derived from {@link WebhookEventCatalog}, so every catalog event gets a
+ * typed handler and the two can never drift apart.
  *
  * @internal
  */
-export interface WebhookEventMap {
-  'payment.created': PaymentCreatedEvent;
-  'payment.completed': PaymentCompletedEvent;
-  'payment.failed': PaymentFailedEvent;
-  'payment.expired': PaymentExpiredEvent;
-  'payment.split_processed': PaymentSplitProcessedEvent;
-  'refund.issued': RefundIssuedEvent;
-  'dispute.opened': DisputeOpenedEvent;
-  'transaction.multisig_required': TransactionMultisigRequiredEvent;
-  'transaction.multisig_completed': TransactionMultisigCompletedEvent;
-  test: TestEvent;
-}
+export type WebhookEventMap = {
+  [K in WebhookEventType]: WebhookEnvelope<K, WebhookEventCatalog[K]>;
+};
 
 /** An async or sync handler for a specific event type. */
 export type WebhookEventHandler<K extends WebhookEventType> = (
@@ -60,8 +44,8 @@ export interface WebhookHandlerOptions extends ConstructEventOptions {
   secret: string | string[];
 
   /**
-   * Per-event handlers. Only the types you list are called; unrecognised types
-   * are silently ignored. The handler receives a narrowed event object whose
+   * Per-event handlers. Only the types you list are called; other types are
+   * acknowledged with `200` and passed to {@link WebhookHandlerOptions.onUnhandled}. The handler receives a narrowed event object whose
    * `data` field is typed for the specific event.
    *
    * @example
@@ -77,6 +61,24 @@ export interface WebhookHandlerOptions extends ConstructEventOptions {
    * ```
    */
   on: WebhookHandlerMap;
+
+  /**
+   * Called when a handler in `on` throws or rejects. The response is still
+   * `500` with a generic body; error details are never sent to the caller.
+   * Errors thrown by this callback are swallowed.
+   *
+   * @example
+   * ```ts
+   * onError: (error, event) => logger.error({ err: error, eventId: event.id }, 'webhook failed'),
+   * ```
+   */
+  onError?: (error: unknown, event: FacilPayEvent) => void | Promise<void>;
+
+  /**
+   * Called when a verified event has no handler registered in `on`. The
+   * response is still `200`. Errors thrown by this callback are swallowed.
+   */
+  onUnhandled?: (event: FacilPayEvent) => void | Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -109,15 +111,42 @@ async function verifyAndDispatch(
     | WebhookEventHandler<WebhookEventType>
     | undefined;
 
-  if (handler) {
-    try {
-      await handler(event as never);
-    } catch {
-      return 'handler_error';
-    }
+  if (!handler) {
+    await invokeCallbackSafely(() => options.onUnhandled?.(event));
+    return 'ok';
+  }
+
+  try {
+    await handler(event as never);
+  } catch (err) {
+    await invokeCallbackSafely(() => options.onError?.(err, event));
+    return 'handler_error';
   }
 
   return 'ok';
+}
+
+/** Runs a user callback, ignoring anything it throws so the response is unaffected. */
+async function invokeCallbackSafely(callback: () => void | Promise<void>): Promise<void> {
+  try {
+    await callback();
+  } catch {
+    // A failing onError / onUnhandled callback must never crash the request.
+  }
+}
+
+type DispatchOutcome = Awaited<ReturnType<typeof verifyAndDispatch>>;
+
+/** The status code and JSON body every adapter sends for a given outcome. */
+function outcomeResponse(outcome: DispatchOutcome): { status: number; body: unknown } {
+  switch (outcome) {
+    case 'bad_signature':
+      return { status: 400, body: { error: 'Invalid webhook signature.' } };
+    case 'handler_error':
+      return { status: 500, body: { error: 'Internal server error.' } };
+    default:
+      return { status: 200, body: { received: true } };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +246,29 @@ export type ExpressWebhookHandler = (
 export function createWebhookHandler(options: WebhookHandlerOptions): ExpressWebhookHandler;
 
 // ---------------------------------------------------------------------------
-// Overload implementation — returns both adapter types via `.express` property
+// Fastify adapter
+// ---------------------------------------------------------------------------
+
+// Minimal structural typings so the SDK stays dependency-free (no `fastify`).
+export interface FastifyRequest {
+  headers: Record<string, string | string[] | undefined>;
+  body?: unknown;
+  /** Set by raw body plugins such as `fastify-raw-body`. */
+  rawBody?: string | Buffer;
+}
+
+export interface FastifyReply {
+  code(statusCode: number): FastifyReply;
+  send(payload?: unknown): FastifyReply;
+}
+
+export type FastifyWebhookHandler = (
+  request: FastifyRequest,
+  reply: FastifyReply,
+) => Promise<FastifyReply>;
+
+// ---------------------------------------------------------------------------
+// Overload implementation — other adapters via `.express` / `.fastify` properties
 // ---------------------------------------------------------------------------
 
 export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebhookHandler {
@@ -227,15 +278,8 @@ export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebho
     const signature = request.headers.get('x-facilpay-signature');
 
     const outcome = await verifyAndDispatch(rawBody, signature, options);
-
-    switch (outcome) {
-      case 'bad_signature':
-        return Response.json({ error: 'Invalid webhook signature.' }, { status: 400 });
-      case 'handler_error':
-        return Response.json({ error: 'Internal server error.' }, { status: 500 });
-      default:
-        return Response.json({ received: true }, { status: 200 });
-    }
+    const { status, body } = outcomeResponse(outcome);
+    return Response.json(body, { status });
   };
 
   return fetchHandler;
@@ -265,16 +309,75 @@ createWebhookHandler.express = function expressAdapter(
     const signature = req.get('x-facilpay-signature') ?? req.get('X-FacilPay-Signature');
 
     const outcome = await verifyAndDispatch(rawBody, signature, options);
+    const { status, body } = outcomeResponse(outcome);
+    res.status(status).json(body);
+  };
+};
 
-    switch (outcome) {
-      case 'bad_signature':
-        res.status(400).json({ error: 'Invalid webhook signature.' });
-        return;
-      case 'handler_error':
-        res.status(500).json({ error: 'Internal server error.' });
-        return;
-      default:
-        res.status(200).json({ received: true });
+/**
+ * Build a Fastify route handler. Identical options to
+ * {@link createWebhookHandler}; the only difference is the calling convention
+ * (`request, reply`).
+ *
+ * Fastify parses JSON bodies by default, so make the raw body available in one
+ * of two ways:
+ * - register a `fastify-raw-body`-style plugin that sets `request.rawBody`, or
+ * - add a content type parser that keeps the body as a `Buffer`:
+ *   `fastify.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body))`.
+ *
+ * - Returns `400` when the raw body is unavailable.
+ * - Returns `400` on a missing or invalid signature.
+ * - Returns `500` when your handler throws.
+ * - Returns `200` on success.
+ *
+ * @example
+ * ```ts
+ * import Fastify from 'fastify';
+ * import { createWebhookHandler } from '@facilpay/sdk';
+ *
+ * const fastify = Fastify();
+ *
+ * fastify.register(async (scope) => {
+ *   scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) =>
+ *     done(null, body),
+ *   );
+ *   scope.post(
+ *     '/webhooks/facilpay',
+ *     createWebhookHandler.fastify({
+ *       secret: process.env.FACILPAY_WEBHOOK_SECRET!,
+ *       on: {
+ *         'payment.completed': async (event) => {
+ *           console.log('paid', event.data.id);
+ *         },
+ *       },
+ *     }),
+ *   );
+ * });
+ * ```
+ */
+createWebhookHandler.fastify = function fastifyAdapter(
+  options: WebhookHandlerOptions,
+): FastifyWebhookHandler {
+  return async (request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> => {
+    // Prefer `request.rawBody` (raw-body plugins), then a Buffer or string body
+    // (a `parseAs: 'buffer'` / `'string'` content type parser).
+    let rawBody: WebhookPayload;
+    if (Buffer.isBuffer(request.rawBody) || typeof request.rawBody === 'string') {
+      rawBody = request.rawBody;
+    } else if (Buffer.isBuffer(request.body) || typeof request.body === 'string') {
+      rawBody = request.body;
+    } else {
+      return reply.code(400).send({
+        error:
+          'Raw body unavailable. Register a raw body plugin or a content type parser with parseAs: "buffer" before this handler.',
+      });
     }
+
+    const header = request.headers['x-facilpay-signature'];
+    const signature = Array.isArray(header) ? header[0] : header;
+
+    const outcome = await verifyAndDispatch(rawBody, signature, options);
+    const { status, body } = outcomeResponse(outcome);
+    return reply.code(status).send(body);
   };
 };

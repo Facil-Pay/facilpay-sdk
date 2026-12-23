@@ -8,6 +8,13 @@ export type {
   PayInstallmentParams,
   SubmitResult,
 } from './payment';
+export {
+  FACILPAY_NETWORKS,
+  createRpcServer,
+  resolveNetworkPassphrase,
+  resolveRpcUrl,
+} from './network';
+export type { FacilPayNetworkConfig } from './network';
 export { EscrowContract } from './escrow';
 export type {
   CreateEscrowParams,

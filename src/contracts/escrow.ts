@@ -2,20 +2,32 @@ import {
   Account,
   Address,
   Keypair,
-  Networks,
+  Operation,
+  SorobanRpc,
   Transaction,
+  TransactionBuilder,
   nativeToScVal,
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
-import type { SorobanRpc } from '@stellar/stellar-sdk';
+import { createRpcServer, resolveNetworkPassphrase, resolveRpcUrl } from './network';
 import { FacilPayContractError, FACILPAY_CONTRACT_ERRORS } from './payment';
 import type { FacilPayNetwork, SubmitResult } from './payment';
 
 export interface EscrowContractOptions {
+  /** Deployed escrow contract id (C...). */
   contractId: string;
+  /** Target network. Defaults to `testnet`. */
   network?: FacilPayNetwork;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet` unless `server`
+   * is given.
+   */
   rpcUrl?: string;
+  /** Optional network passphrase override (defaults derived from `network`). */
+  networkPassphrase?: string;
+  /** Pre-configured Soroban RPC client. Takes precedence over `rpcUrl`. */
   server?: SorobanRpc.Server;
 }
 
@@ -61,18 +73,25 @@ function mapEscrowError(code: number): FacilPayContractError {
 }
 
 export class EscrowContract {
-  private readonly contractId: string;
-  private readonly network: FacilPayNetwork;
+  readonly contractId: string;
+  readonly network: FacilPayNetwork;
+  /** The resolved RPC endpoint, or `undefined` when a custom `server` was passed. */
+  readonly rpcUrl?: string;
+  readonly networkPassphrase: string;
+
   private readonly server: SorobanRpc.Server;
 
   constructor(options: EscrowContractOptions) {
     this.contractId = options.contractId;
     this.network = options.network ?? 'testnet';
-    this.server = options.server ?? new SorobanRpc.Server(options.rpcUrl ?? 'https://soroban-testnet.stellar.org');
-  }
-
-  private get networkPassphrase(): string {
-    return this.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+    this.networkPassphrase = resolveNetworkPassphrase(this.network, options.networkPassphrase);
+    if (options.server) {
+      this.rpcUrl = options.rpcUrl;
+      this.server = options.server;
+    } else {
+      this.rpcUrl = resolveRpcUrl(this.network, options.rpcUrl);
+      this.server = createRpcServer(this.rpcUrl);
+    }
   }
 
   private async build(method: string, args: xdr.ScVal[], signer: string): Promise<Transaction> {

@@ -2,7 +2,6 @@ import {
   Account,
   Address,
   Contract,
-  Networks,
   SorobanRpc,
   Transaction,
   TransactionBuilder,
@@ -10,6 +9,13 @@ import {
   scValToNative,
   xdr,
 } from '@stellar/stellar-sdk';
+
+import {
+  createRpcServer,
+  resolveNetworkPassphrase,
+  resolveRpcUrl,
+  type FacilPayNetwork,
+} from './network';
 
 /**
  * FacilPay payment contract bindings.
@@ -21,15 +27,18 @@ import {
  * 7 decimals of precision, so `1_0000000n` equals `1.0` token.
  */
 
-export type FacilPayNetwork = 'mainnet' | 'testnet' | 'futurenet' | 'local';
+export type { FacilPayNetwork } from './network';
 
 export interface PaymentContractOptions {
   /** Deployed payment contract id (C...). */
   contractId: string;
   /** Target network. */
   network: FacilPayNetwork;
-  /** Soroban RPC endpoint. */
-  rpcUrl: string;
+  /**
+   * Soroban RPC endpoint. Optional for networks with a public default
+   * (`testnet`, `futurenet`, `local`); required for `mainnet`.
+   */
+  rpcUrl?: string;
   /** Optional network passphrase override (defaults derived from `network`). */
   networkPassphrase?: string;
 }
@@ -128,13 +137,6 @@ export class FacilPayContractError extends Error {
         : 'FacilPayContractError';
   }
 }
-
-const NETWORK_PASSPHRASES: Record<FacilPayNetwork, string> = {
-  mainnet: Networks.PUBLIC,
-  testnet: Networks.TESTNET,
-  futurenet: Networks.FUTURENET,
-  local: Networks.STANDALONE,
-};
 
 function toI128(value: bigint): xdr.ScVal {
   return nativeToScVal(value, { type: 'i128' });
@@ -258,9 +260,9 @@ export class PaymentContract {
   constructor(options: PaymentContractOptions) {
     this.contractId = options.contractId;
     this.network = options.network;
-    this.rpcUrl = options.rpcUrl;
-    this.networkPassphrase = options.networkPassphrase ?? NETWORK_PASSPHRASES[options.network];
-    this.server = new SorobanRpc.Server(this.rpcUrl);
+    this.rpcUrl = resolveRpcUrl(options.network, options.rpcUrl);
+    this.networkPassphrase = resolveNetworkPassphrase(options.network, options.networkPassphrase);
+    this.server = createRpcServer(this.rpcUrl);
     this.contract = new Contract(this.contractId);
   }
 

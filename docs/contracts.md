@@ -33,18 +33,30 @@ import { PaymentContract, type FacilPayNetwork } from '@facilpay/sdk/contracts';
 const contract = new PaymentContract({
   contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4', // Your contract ID
   network: 'testnet', // 'mainnet' | 'testnet' | 'futurenet' | 'local'
-  rpcUrl: 'https://soroban-testnet.stellar.org',
+  // rpcUrl is optional on testnet, futurenet and local
 });
 ```
 
 ### Available Networks
 
-| Network | RPC URL | Use Case |
-|---------|---------|----------|
-| `testnet` | `https://soroban-testnet.stellar.org` | Development and testing |
-| `mainnet` | `https://soroban-mainnet.stellar.org` | Production |
-| `futurenet` | `https://rpc-futurenet.stellar.org` | Next-version testing |
-| `local` | `http://localhost:8000` | Local standalone node |
+`PaymentContract`, `EscrowContract` and `RefundContract` all take the network passphrase and default RPC URL from the same table (exported as `FACILPAY_NETWORKS`):
+
+| Network | Default RPC URL | Passphrase | Use Case |
+|---------|-----------------|------------|----------|
+| `testnet` | `https://soroban-testnet.stellar.org` | `Networks.TESTNET` | Development and testing |
+| `mainnet` | none — pass `rpcUrl` | `Networks.PUBLIC` | Production |
+| `futurenet` | `https://rpc-futurenet.stellar.org` | `Networks.FUTURENET` | Next-version testing |
+| `local` | `http://localhost:8000/soroban/rpc` | `Networks.STANDALONE` | Local standalone node |
+
+There is no public mainnet Soroban RPC endpoint, so `rpcUrl` is required on `mainnet`; the constructor throws a clear error without it:
+
+```ts
+const contract = new PaymentContract({
+  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+  network: 'mainnet',
+  rpcUrl: 'https://your-mainnet-rpc-provider.example.com',
+});
+```
 
 ### Custom Network Passphrase
 

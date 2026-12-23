@@ -91,29 +91,66 @@ export async function POST(req: Request) {
 
 ### Fastify
 
+Use `createWebhookHandler.fastify()`. It verifies the signature, dispatches to your `on` handlers, and replies with the same status codes and bodies as the Fetch and Express adapters. `fastify` is not a dependency of the SDK; the request and reply types are declared structurally.
+
+Fastify parses JSON bodies by default, so keep the raw body for the webhook route. Either register a content type parser that keeps the body as a `Buffer` (scoped to the webhook route, as below), or use a raw body plugin such as `fastify-raw-body`, which sets `request.rawBody`:
+
 ```ts
 import Fastify from 'fastify';
-import { constructEvent } from '@facilpay/sdk';
+import { createWebhookHandler } from '@facilpay/sdk';
 
 const fastify = Fastify();
 
-fastify.post('/webhooks/facilpay', async (request, reply) => {
-  const signature = request.headers['x-facilpay-signature'];
-  if (!signature) {
-    return reply.status(400).send('Missing signature');
-  }
+fastify.register(async (scope) => {
+  // Keep the body as a Buffer for this scope only.
+  scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => {
+    done(null, body);
+  });
 
-  try {
-    // Fastify provides raw body via request.body as a Buffer
-    const rawBody = request.body as Buffer;
-    const event = await constructEvent(rawBody, signature, process.env.WEBHOOK_SECRET!);
-    
-    // Handle event...
-    
-    return { received: true };
-  } catch (err) {
-    return reply.status(400).send('Invalid signature');
-  }
+  scope.post(
+    '/webhooks/facilpay',
+    createWebhookHandler.fastify({
+      secret: process.env.WEBHOOK_SECRET!,
+      on: {
+        'payment.completed': async (event) => {
+          console.log('Payment completed:', event.data.id);
+        },
+      },
+    }),
+  );
+});
+```
+
+| Situation | Status | Body |
+|-----------|--------|------|
+| Raw body unavailable (JSON already parsed) | `400` | `{ "error": "Raw body unavailable. …" }` |
+| Missing or invalid signature | `400` | `{ "error": "Invalid webhook signature." }` |
+| Your handler throws | `500` | `{ "error": "Internal server error." }` |
+| Success | `200` | `{ "received": true }` |
+
+### Logging errors and unhandled events
+
+`createWebhookHandler()` and its `.express()` and `.fastify()` adapters accept two optional callbacks:
+
+- `onError(error, event)` is called when one of your `on` handlers throws or rejects. The response is still `500` with a generic body; error details are never sent to the caller.
+- `onUnhandled(event)` is called when a verified event has no handler in `on`. The response is still `200`.
+
+An error thrown inside either callback is ignored, so it never changes the response.
+
+```ts
+const handler = createWebhookHandler({
+  secret: process.env.WEBHOOK_SECRET!,
+  on: {
+    'payment.completed': async (event) => {
+      await db.markPaid(event.data.id);
+    },
+  },
+  onError: (error, event) => {
+    logger.error({ err: error, eventId: event.id, type: event.type }, 'Webhook handler failed');
+  },
+  onUnhandled: (event) => {
+    logger.info({ eventId: event.id, type: event.type }, 'No handler for webhook event');
+  },
 });
 ```
 
