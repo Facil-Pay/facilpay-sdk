@@ -1,9 +1,28 @@
 import { FacilPaySignatureVerificationError } from '../errors';
+import type { StringMetadata } from '../types';
 import { constructEvent, type ConstructEventOptions, type WebhookPayload } from './verify';
+import type { WebhookEventStore } from './store';
 import type {
+  DisputeOpenedEvent,
+  DisputeClosedEvent,
+  DisputeUpdatedEvent,
   FacilPayEvent,
-  WebhookEnvelope,
-  WebhookEventCatalog,
+  PaymentLinkCreatedEvent,
+  PaymentLinkExpiredEvent,
+  PaymentLinkPaidEvent,
+  PaymentCompletedEvent,
+  PaymentCreatedEvent,
+  PaymentExpiredEvent,
+  PaymentFailedEvent,
+  PaymentSplitProcessedEvent,
+  RecurringPaymentCancelledEvent,
+  RecurringPaymentChargedEvent,
+  RecurringPaymentCreatedEvent,
+  RecurringPaymentFailedEvent,
+  RefundIssuedEvent,
+  TestEvent,
+  TransactionMultisigCompletedEvent,
+  TransactionMultisigRequiredEvent,
   WebhookEventType,
 } from './events';
 
@@ -18,25 +37,46 @@ import type {
  *
  * @internal
  */
-export type WebhookEventMap = {
-  [K in WebhookEventType]: WebhookEnvelope<K, WebhookEventCatalog[K]>;
-};
+export interface WebhookEventMap<TMeta extends StringMetadata<TMeta> = Record<string, string>> {
+  'payment.created': PaymentCreatedEvent<TMeta>;
+  'payment.completed': PaymentCompletedEvent<TMeta>;
+  'payment.failed': PaymentFailedEvent<TMeta>;
+  'payment.expired': PaymentExpiredEvent<TMeta>;
+  'payment.split_processed': PaymentSplitProcessedEvent<TMeta>;
+  'payment_link.created': PaymentLinkCreatedEvent<TMeta>;
+  'payment_link.paid': PaymentLinkPaidEvent<TMeta>;
+  'payment_link.expired': PaymentLinkExpiredEvent<TMeta>;
+  'refund.issued': RefundIssuedEvent;
+  'dispute.opened': DisputeOpenedEvent;
+  'dispute.updated': DisputeUpdatedEvent;
+  'dispute.closed': DisputeClosedEvent;
+  'recurring_payment.created': RecurringPaymentCreatedEvent<TMeta>;
+  'recurring_payment.charged': RecurringPaymentChargedEvent<TMeta>;
+  'recurring_payment.failed': RecurringPaymentFailedEvent<TMeta>;
+  'recurring_payment.cancelled': RecurringPaymentCancelledEvent<TMeta>;
+  'transaction.multisig_required': TransactionMultisigRequiredEvent;
+  'transaction.multisig_completed': TransactionMultisigCompletedEvent;
+  test: TestEvent;
+}
 
 /** An async or sync handler for a specific event type. */
-export type WebhookEventHandler<K extends WebhookEventType> = (
-  event: WebhookEventMap[K],
-) => void | Promise<void>;
+export type WebhookEventHandler<
+  K extends WebhookEventType,
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> = (event: WebhookEventMap<TMeta>[K]) => void | Promise<void>;
 
 /** The `on` map passed to {@link createWebhookHandler}. */
-export type WebhookHandlerMap = {
-  [K in WebhookEventType]?: WebhookEventHandler<K>;
+export type WebhookHandlerMap<TMeta extends StringMetadata<TMeta> = Record<string, string>> = {
+  [K in WebhookEventType]?: WebhookEventHandler<K, TMeta>;
 };
 
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
 
-export interface WebhookHandlerOptions extends ConstructEventOptions {
+export interface WebhookHandlerOptions<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+> extends ConstructEventOptions {
   /**
    * The endpoint signing secret (`whsec_…`). Pass an array of two secrets
    * during key rotation — both are tried before rejecting.
@@ -60,43 +100,27 @@ export interface WebhookHandlerOptions extends ConstructEventOptions {
    * }
    * ```
    */
-  on: WebhookHandlerMap;
-
-  /**
-   * Called when a handler in `on` throws or rejects. The response is still
-   * `500` with a generic body; error details are never sent to the caller.
-   * Errors thrown by this callback are swallowed.
-   *
-   * @example
-   * ```ts
-   * onError: (error, event) => logger.error({ err: error, eventId: event.id }, 'webhook failed'),
-   * ```
-   */
-  onError?: (error: unknown, event: FacilPayEvent) => void | Promise<void>;
-
-  /**
-   * Called when a verified event has no handler registered in `on`. The
-   * response is still `200`. Errors thrown by this callback are swallowed.
-   */
-  onUnhandled?: (event: FacilPayEvent) => void | Promise<void>;
+  on: WebhookHandlerMap<TMeta>;
 }
+
+type DispatchOutcome = 'bad_signature' | 'ok' | 'duplicate' | 'handler_error';
 
 // ---------------------------------------------------------------------------
 // Shared verification + dispatch
 // ---------------------------------------------------------------------------
 
-async function verifyAndDispatch(
+async function verifyAndDispatch<TMeta extends StringMetadata<TMeta>>(
   rawBody: WebhookPayload,
   signature: string | null | undefined,
-  options: WebhookHandlerOptions,
+  options: WebhookHandlerOptions<TMeta>,
 ): Promise<'bad_signature' | 'ok' | 'handler_error'> {
   if (!signature) {
     return 'bad_signature';
   }
 
-  let event: FacilPayEvent;
+  let event: FacilPayEvent<TMeta>;
   try {
-    event = await constructEvent<FacilPayEvent>(rawBody, signature, options.secret, {
+    event = await constructEvent<FacilPayEvent<TMeta>>(rawBody, signature, options.secret, {
       tolerance: options.tolerance,
       now: options.now,
     });
@@ -108,18 +132,37 @@ async function verifyAndDispatch(
   }
 
   const handler = options.on[event.type as WebhookEventType] as
-    | WebhookEventHandler<WebhookEventType>
-    | undefined;
+    WebhookEventHandler<WebhookEventType, TMeta> | undefined;
 
   if (!handler) {
-    await invokeCallbackSafely(() => options.onUnhandled?.(event));
     return 'ok';
+  }
+
+  const store = options.store;
+  const eventId = typeof event.id === 'string' && event.id.length > 0 ? event.id : undefined;
+  if (store && eventId) {
+    let claimed: boolean;
+    try {
+      claimed = await store.claim(eventId);
+    } catch {
+      // The store is unavailable: answer 500 so the delivery is retried later.
+      return 'handler_error';
+    }
+    if (!claimed) {
+      return 'duplicate';
+    }
   }
 
   try {
     await handler(event as never);
-  } catch (err) {
-    await invokeCallbackSafely(() => options.onError?.(err, event));
+  } catch {
+    if (store && eventId) {
+      try {
+        await store.release(eventId);
+      } catch {
+        // Nothing more to do: the handler error is what gets reported.
+      }
+    }
     return 'handler_error';
   }
 
@@ -166,6 +209,8 @@ export type FetchWebhookHandler = (request: Request) => Promise<Response>;
  * - Returns `400` when the signature is wrong or the payload was tampered with.
  * - Returns `500` when your handler throws.
  * - Returns `200 { received: true }` on success.
+ * - Returns `200 { received: true, duplicate: true }` without calling your
+ *   handler when `store` already holds the event ID.
  *
  * @example Next.js App Router (`app/api/webhooks/facilpay/route.ts`):
  * ```ts
@@ -185,7 +230,9 @@ export type FetchWebhookHandler = (request: Request) => Promise<Response>;
  * export { handler as POST };
  * ```
  */
-export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebhookHandler;
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): FetchWebhookHandler;
 
 // ---------------------------------------------------------------------------
 // Express adapter
@@ -220,7 +267,7 @@ export type ExpressWebhookHandler = (
  *
  * - Returns `400` on a missing or invalid signature.
  * - Returns `500` when your handler throws.
- * - Returns `200` on success.
+ * - Returns `200` on success, and for a duplicate when `store` is set.
  *
  * @example
  * ```ts
@@ -243,7 +290,9 @@ export type ExpressWebhookHandler = (
  * );
  * ```
  */
-export function createWebhookHandler(options: WebhookHandlerOptions): ExpressWebhookHandler;
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): ExpressWebhookHandler;
 
 // ---------------------------------------------------------------------------
 // Fastify adapter
@@ -271,15 +320,26 @@ export type FastifyWebhookHandler = (
 // Overload implementation — other adapters via `.express` / `.fastify` properties
 // ---------------------------------------------------------------------------
 
-export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebhookHandler {
+export function createWebhookHandler<TMeta extends StringMetadata<TMeta> = Record<string, string>>(
+  options: WebhookHandlerOptions<TMeta>,
+): FetchWebhookHandler {
   // Fetch (default) handler
   const fetchHandler: FetchWebhookHandler = async (request: Request): Promise<Response> => {
     const rawBody = await request.text();
     const signature = request.headers.get('x-facilpay-signature');
 
     const outcome = await verifyAndDispatch(rawBody, signature, options);
-    const { status, body } = outcomeResponse(outcome);
-    return Response.json(body, { status });
+
+    switch (outcome) {
+      case 'bad_signature':
+        return Response.json({ error: 'Invalid webhook signature.' }, { status: 400 });
+      case 'handler_error':
+        return Response.json({ error: 'Internal server error.' }, { status: 500 });
+      case 'duplicate':
+        return Response.json({ received: true, duplicate: true }, { status: 200 });
+      default:
+        return Response.json({ received: true }, { status: 200 });
+    }
   };
 
   return fetchHandler;
@@ -290,9 +350,9 @@ export function createWebhookHandler(options: WebhookHandlerOptions): FetchWebho
  * {@link createWebhookHandler}; the only difference is the calling convention
  * (`req, res, next`).
  */
-createWebhookHandler.express = function expressAdapter(
-  options: WebhookHandlerOptions,
-): ExpressWebhookHandler {
+createWebhookHandler.express = function expressAdapter<
+  TMeta extends StringMetadata<TMeta> = Record<string, string>,
+>(options: WebhookHandlerOptions<TMeta>): ExpressWebhookHandler {
   return async (req: ExpressRequest, res: ExpressResponse, next: NextFunction): Promise<void> => {
     // Express with express.raw() delivers the body as a Buffer.
     // Fall back to a string for frameworks that pre-parse it as text.
@@ -302,7 +362,9 @@ createWebhookHandler.express = function expressAdapter(
     } else if (typeof req.body === 'string') {
       rawBody = req.body;
     } else {
-      res.status(400).json({ error: 'Raw body unavailable. Add express.raw() before this handler.' });
+      res
+        .status(400)
+        .json({ error: 'Raw body unavailable. Add express.raw() before this handler.' });
       return;
     }
 
@@ -314,63 +376,18 @@ createWebhookHandler.express = function expressAdapter(
   };
 };
 
-/**
- * Build a Fastify route handler. Identical options to
- * {@link createWebhookHandler}; the only difference is the calling convention
- * (`request, reply`).
- *
- * Fastify parses JSON bodies by default, so make the raw body available in one
- * of two ways:
- * - register a `fastify-raw-body`-style plugin that sets `request.rawBody`, or
- * - add a content type parser that keeps the body as a `Buffer`:
- *   `fastify.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body))`.
- *
- * - Returns `400` when the raw body is unavailable.
- * - Returns `400` on a missing or invalid signature.
- * - Returns `500` when your handler throws.
- * - Returns `200` on success.
- *
- * @example
- * ```ts
- * import Fastify from 'fastify';
- * import { createWebhookHandler } from '@facilpay/sdk';
- *
- * const fastify = Fastify();
- *
- * fastify.register(async (scope) => {
- *   scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) =>
- *     done(null, body),
- *   );
- *   scope.post(
- *     '/webhooks/facilpay',
- *     createWebhookHandler.fastify({
- *       secret: process.env.FACILPAY_WEBHOOK_SECRET!,
- *       on: {
- *         'payment.completed': async (event) => {
- *           console.log('paid', event.data.id);
- *         },
- *       },
- *     }),
- *   );
- * });
- * ```
- */
-createWebhookHandler.fastify = function fastifyAdapter(
-  options: WebhookHandlerOptions,
-): FastifyWebhookHandler {
-  return async (request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> => {
-    // Prefer `request.rawBody` (raw-body plugins), then a Buffer or string body
-    // (a `parseAs: 'buffer'` / `'string'` content type parser).
-    let rawBody: WebhookPayload;
-    if (Buffer.isBuffer(request.rawBody) || typeof request.rawBody === 'string') {
-      rawBody = request.rawBody;
-    } else if (Buffer.isBuffer(request.body) || typeof request.body === 'string') {
-      rawBody = request.body;
-    } else {
-      return reply.code(400).send({
-        error:
-          'Raw body unavailable. Register a raw body plugin or a content type parser with parseAs: "buffer" before this handler.',
-      });
+    switch (outcome) {
+      case 'bad_signature':
+        res.status(400).json({ error: 'Invalid webhook signature.' });
+        return;
+      case 'handler_error':
+        res.status(500).json({ error: 'Internal server error.' });
+        return;
+      case 'duplicate':
+        res.status(200).json({ received: true, duplicate: true });
+        return;
+      default:
+        res.status(200).json({ received: true });
     }
 
     const header = request.headers['x-facilpay-signature'];

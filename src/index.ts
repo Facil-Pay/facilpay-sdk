@@ -3,8 +3,14 @@ import {
   FacilPayAPIError,
   FacilPayConnectionError,
   FacilPayError,
+  FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  FacilPayTimeoutError,
+  FacilPayAbortError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
 } from './core/errors';
 import { VERSION } from './core/version';
 
@@ -13,12 +19,32 @@ export {
   FacilPayAPIError,
   FacilPayConnectionError,
   FacilPayError,
+  FacilPayRateLimitError,
   FacilPaySignatureVerificationError,
   FacilPayValidationError,
+  FacilPayTimeoutError,
+  FacilPayAbortError,
+  isFacilPayError,
+  isFacilPayAPIError,
+  isFacilPayConnectionError,
   VERSION,
 };
-export type { FacilPayOptions, Environment } from './client';
-export type { Logger } from './core/http';
+export { formatAmount, fromMinorUnits, toMinorUnits } from './amount';
+export type {
+  FacilPayOptions,
+  FacilPayEnvironment,
+  FacilPayEnvironment as Environment,
+} from './client';
+export type {
+  HttpResponse,
+  Logger,
+  OnResponse,
+  ResponsePromise,
+  RetryOptions,
+  WithResponse,
+} from './core/http';
+export type { RateLimitInfo } from './core/errors';
+export type { Payment, PaymentStatus, StringMetadata } from './types';
 
 // Every resource module, including its parameter and response types, so
 // consumers can type their own wrappers without deep imports.
@@ -35,12 +61,24 @@ export type {
 } from './core/pagination';
 
 // Webhook verification helpers and signed event types.
-export { Webhooks, constructEvent, generateTestHeader, verifySignature } from './webhooks/verify';
-export type { ConstructEventOptions, WebhookPayload } from './webhooks/verify';
+export {
+  DEFAULT_TOLERANCE_SECONDS,
+  Webhooks,
+  constructEvent,
+  generateTestHeader,
+  verifySignature,
+} from './webhooks/verify';
+export type {
+  ConstructEventOptions,
+  GenerateTestHeaderOptions,
+  WebhookPayload,
+} from './webhooks/verify';
 export { isEventType } from './webhooks/events';
 
 // Framework webhook handler factory (Express, Next.js App Router, Hono, Workers, …).
 export { createWebhookHandler } from './webhooks/handler';
+export { MemoryWebhookEventStore } from './webhooks/store';
+export type { MemoryWebhookEventStoreOptions, WebhookEventStore } from './webhooks/store';
 export type {
   WebhookEventHandler,
   WebhookEventMap,
@@ -60,7 +98,9 @@ export type {
   DisputeOpenedEvent,
   DisputeUpdatedEvent,
   FacilPayEvent,
-  MultisigTransaction,
+  PaymentLinkCreatedEvent,
+  PaymentLinkExpiredEvent,
+  PaymentLinkPaidEvent,
   PaymentCompletedEvent,
   PaymentCreatedEvent,
   PaymentExpiredEvent,
@@ -70,7 +110,6 @@ export type {
   PaymentLinkExpiredEvent,
   PaymentLinkPaidEvent,
   PaymentSplitProcessedEvent,
-  RecurringPayment as WebhookRecurringPayment,
   RecurringPaymentCancelledEvent,
   RecurringPaymentChargedEvent,
   RecurringPaymentCreatedEvent,

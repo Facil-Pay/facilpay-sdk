@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebhookHandler, type FastifyReply } from './handler';
 import { generateTestHeader } from './verify';
+import { MemoryWebhookEventStore, type WebhookEventStore } from './store';
 import type { FacilPayEvent, PaymentCompletedEvent, RefundIssuedEvent } from './events';
 
 // ---------------------------------------------------------------------------
@@ -325,10 +326,10 @@ describe('createWebhookHandler.express — Express adapter', () => {
 });
 
 // ---------------------------------------------------------------------------
-// onError / onUnhandled callbacks
+// Duplicate-delivery protection (store option)
 // ---------------------------------------------------------------------------
 
-function makeFetchRequest(body: string): Request {
+function makeRequest(body = PAYMENT_COMPLETED_BODY): Request {
   return new Request('https://example.com/webhooks', {
     method: 'POST',
     body,
@@ -336,345 +337,175 @@ function makeFetchRequest(body: string): Request {
   });
 }
 
-describe('createWebhookHandler — onError / onUnhandled (Fetch adapter)', () => {
-  it('calls onError with the thrown error and event, and keeps the generic 500 body', async () => {
-    const failure = new Error('DB write failed: secret connection string');
-    const onError = vi.fn();
+describe('createWebhookHandler — duplicate-delivery protection', () => {
+  it('processes the first delivery and claims its event ID', async () => {
+    const store = new MemoryWebhookEventStore();
+    const claim = vi.spyOn(store, 'claim');
+    const onCompleted = vi.fn();
     const handler = createWebhookHandler({
       secret: SECRET,
-      on: {
-        'payment.completed': async () => {
-          throw failure;
-        },
-      },
-      onError,
+      store,
+      on: { 'payment.completed': onCompleted },
     });
 
-    const res = await handler(makeFetchRequest(PAYMENT_COMPLETED_BODY));
-    expect(res.status).toBe(500);
-    const body = await res.json();
-    expect(body).toEqual({ error: 'Internal server error.' });
-    expect(JSON.stringify(body)).not.toContain('secret connection string');
-    expect(onError).toHaveBeenCalledOnce();
-    const [error, event] = onError.mock.calls[0] as [unknown, FacilPayEvent];
-    expect(error).toBe(failure);
-    expect(event.id).toBe('evt_001');
-  });
-
-  it('calls onUnhandled when no handler is registered and still returns 200', async () => {
-    const onUnhandled = vi.fn();
-    const onError = vi.fn();
-    const handler = createWebhookHandler({
-      secret: SECRET,
-      on: { 'refund.issued': vi.fn() },
-      onUnhandled,
-      onError,
-    });
-
-    const res = await handler(makeFetchRequest(PAYMENT_COMPLETED_BODY));
+    const res = await handler(makeRequest());
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ received: true });
-    expect(onUnhandled).toHaveBeenCalledOnce();
-    expect((onUnhandled.mock.calls[0] as [FacilPayEvent])[0].type).toBe('payment.completed');
-    expect(onError).not.toHaveBeenCalled();
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(claim).toHaveBeenCalledWith('evt_001');
   });
 
-  it('does not call onUnhandled when a handler is registered', async () => {
-    const onUnhandled = vi.fn();
+  it('returns 200 for a duplicate without calling the handler again', async () => {
+    const onCompleted = vi.fn();
     const handler = createWebhookHandler({
       secret: SECRET,
-      on: { 'payment.completed': vi.fn() },
-      onUnhandled,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
     });
 
-    const res = await handler(makeFetchRequest(PAYMENT_COMPLETED_BODY));
+    await handler(makeRequest());
+    const res = await handler(makeRequest());
     expect(res.status).toBe(200);
-    expect(onUnhandled).not.toHaveBeenCalled();
+    expect(await res.json()).toEqual({ received: true, duplicate: true });
+    expect(onCompleted).toHaveBeenCalledOnce();
   });
 
-  it('does not call the callbacks when the signature is invalid', async () => {
-    const onUnhandled = vi.fn();
-    const onError = vi.fn();
-    const handler = createWebhookHandler({ secret: SECRET, on: {}, onUnhandled, onError });
+  it('processes concurrent duplicates only once', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const onCompleted = vi.fn(() => gate);
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const pending = Promise.all([handler(makeRequest()), handler(makeRequest()), handler(makeRequest())]);
+    // Let the duplicates reach the store while the first handler is still running.
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    const responses = await pending;
+
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
+    const bodies = await Promise.all(responses.map((r) => r.json()));
+    expect(bodies.filter((b) => b.duplicate === true)).toHaveLength(2);
+    expect(onCompleted).toHaveBeenCalledOnce();
+  });
+
+  it('releases the claim when the handler fails so a retry is processed', async () => {
+    const store = new MemoryWebhookEventStore();
+    const releaseSpy = vi.spyOn(store, 'release');
+    const onCompleted = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('DB write failed'))
+      .mockResolvedValueOnce(undefined);
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const first = await handler(makeRequest());
+    expect(first.status).toBe(500);
+    expect(releaseSpy).toHaveBeenCalledWith('evt_001');
+
+    const retry = await handler(makeRequest());
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ received: true });
+    expect(onCompleted).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns 500 without calling the handler when the store fails', async () => {
+    const store: WebhookEventStore = {
+      claim: vi.fn().mockRejectedValue(new Error('store down')),
+      release: vi.fn(),
+    };
+    const onCompleted = vi.fn();
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': onCompleted },
+    });
+
+    const res = await handler(makeRequest());
+    expect(res.status).toBe(500);
+    expect(onCompleted).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the store for an invalid signature', async () => {
+    const store: WebhookEventStore = { claim: vi.fn(), release: vi.fn() };
+    const handler = createWebhookHandler({
+      secret: SECRET,
+      store,
+      on: { 'payment.completed': vi.fn() },
+    });
 
     const req = new Request('https://example.com/webhooks', {
       method: 'POST',
       body: PAYMENT_COMPLETED_BODY,
       headers: { 'x-facilpay-signature': sign(PAYMENT_COMPLETED_BODY, 'wrong') },
     });
-
     const res = await handler(req);
     expect(res.status).toBe(400);
-    expect(onUnhandled).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
+    expect(store.claim).not.toHaveBeenCalled();
   });
 
-  it('keeps the 500 response when onError throws', async () => {
-    const handler = createWebhookHandler({
-      secret: SECRET,
-      on: {
-        'payment.completed': () => {
-          throw new Error('handler failed');
-        },
-      },
-      onError: async () => {
-        throw new Error('logger failed');
-      },
-    });
-
-    const res = await handler(makeFetchRequest(PAYMENT_COMPLETED_BODY));
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ error: 'Internal server error.' });
-  });
-
-  it('keeps the 200 response when onUnhandled throws', async () => {
-    const handler = createWebhookHandler({
-      secret: SECRET,
-      on: {},
-      onUnhandled: () => {
-        throw new Error('logger failed');
-      },
-    });
-
-    const res = await handler(makeFetchRequest(PAYMENT_COMPLETED_BODY));
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ received: true });
-  });
-});
-
-describe('createWebhookHandler.express — onError / onUnhandled', () => {
-  it('calls onError and responds 500 with a generic body', async () => {
-    const failure = new Error('boom');
-    const onError = vi.fn();
+  it('works in the Express adapter', async () => {
+    const onCompleted = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('oops'))
+      .mockResolvedValue(undefined);
     const handler = createWebhookHandler.express({
       secret: SECRET,
-      on: {
-        'payment.completed': () => {
-          throw failure;
-        },
-      },
-      onError,
+      store: new MemoryWebhookEventStore(),
+      on: { 'payment.completed': onCompleted },
     });
-
-    const { req, res, next, statusMock } = makeExpressContext(
-      Buffer.from(PAYMENT_COMPLETED_BODY),
-      sign(PAYMENT_COMPLETED_BODY),
-    );
-
-    await handler(req, res, next);
-    expect(res.status).toHaveBeenCalledWith(500);
-    const json = statusMock.mock.results[0]?.value.json as ReturnType<typeof vi.fn>;
-    expect(json).toHaveBeenCalledWith({ error: 'Internal server error.' });
-    expect(onError).toHaveBeenCalledOnce();
-    const [error, event] = onError.mock.calls[0] as [unknown, FacilPayEvent];
-    expect(error).toBe(failure);
-    expect(event.type).toBe('payment.completed');
-    expect(next).not.toHaveBeenCalled();
-  });
-
-  it('calls onUnhandled and responds 200', async () => {
-    const onUnhandled = vi.fn();
-    const handler = createWebhookHandler.express({ secret: SECRET, on: {}, onUnhandled });
-
-    const { req, res, next } = makeExpressContext(
-      Buffer.from(REFUND_ISSUED_BODY),
-      sign(REFUND_ISSUED_BODY),
-    );
-
-    await handler(req, res, next);
-    expect(res.status).toHaveBeenCalledWith(200);
-    expect(onUnhandled).toHaveBeenCalledOnce();
-    expect((onUnhandled.mock.calls[0] as [FacilPayEvent])[0].type).toBe('refund.issued');
-  });
-
-  it('keeps the response when either callback throws', async () => {
-    const throwing = () => {
-      throw new Error('callback failed');
+    const deliver = async () => {
+      const ctx = makeExpressContext(
+        Buffer.from(PAYMENT_COMPLETED_BODY),
+        sign(PAYMENT_COMPLETED_BODY),
+      );
+      await handler(ctx.req, ctx.res, ctx.next);
+      return ctx;
     };
 
-    const errorHandler = createWebhookHandler.express({
-      secret: SECRET,
-      on: { 'payment.completed': throwing },
-      onError: throwing,
-    });
-    const errorCtx = makeExpressContext(
-      Buffer.from(PAYMENT_COMPLETED_BODY),
-      sign(PAYMENT_COMPLETED_BODY),
-    );
-    await errorHandler(errorCtx.req, errorCtx.res, errorCtx.next);
-    expect(errorCtx.res.status).toHaveBeenCalledWith(500);
-
-    const unhandledHandler = createWebhookHandler.express({
-      secret: SECRET,
-      on: {},
-      onUnhandled: throwing,
-    });
-    const unhandledCtx = makeExpressContext(
-      Buffer.from(PAYMENT_COMPLETED_BODY),
-      sign(PAYMENT_COMPLETED_BODY),
-    );
-    await unhandledHandler(unhandledCtx.req, unhandledCtx.res, unhandledCtx.next);
-    expect(unhandledCtx.res.status).toHaveBeenCalledWith(200);
+    // Failed first attempt, successful retry, then a duplicate.
+    expect((await deliver()).res.status).toHaveBeenCalledWith(500);
+    expect((await deliver()).res.status).toHaveBeenCalledWith(200);
+    const duplicate = await deliver();
+    expect(duplicate.res.status).toHaveBeenCalledWith(200);
+    const json = duplicate.statusMock.mock.results[0]?.value.json as ReturnType<typeof vi.fn>;
+    expect(json).toHaveBeenCalledWith({ received: true, duplicate: true });
+    expect(onCompleted).toHaveBeenCalledTimes(2);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Fastify adapter (createWebhookHandler.fastify)
-// ---------------------------------------------------------------------------
+describe('MemoryWebhookEventStore', () => {
+  it('forgets claims after the ttl expires', async () => {
+    let now = 0;
+    const store = new MemoryWebhookEventStore({ ttl: 60, now: () => now });
 
-function makeFastifyContext(
-  options: { body?: unknown; rawBody?: string | Buffer; signature?: string | string[] } = {},
-) {
-  const request = {
-    headers: options.signature !== undefined ? { 'x-facilpay-signature': options.signature } : {},
-    body: options.body,
-    rawBody: options.rawBody,
-  };
-  const reply: FastifyReply & { statusCode: number; payload: unknown } = {
-    statusCode: 200,
-    payload: undefined,
-    code(statusCode: number) {
-      reply.statusCode = statusCode;
-      return reply;
-    },
-    send(payload?: unknown) {
-      reply.payload = payload;
-      return reply;
-    },
-  };
-  return { request, reply };
-}
+    expect(await store.claim('evt_1')).toBe(true);
+    expect(await store.claim('evt_1')).toBe(false);
 
-describe('createWebhookHandler.fastify — Fastify adapter', () => {
-  it('responds 200 and calls the handler with a Buffer body', async () => {
-    const onCompleted = vi.fn();
-    const handler = createWebhookHandler.fastify({
-      secret: SECRET,
-      on: { 'payment.completed': onCompleted },
-    });
-    const { request, reply } = makeFastifyContext({
-      body: Buffer.from(PAYMENT_COMPLETED_BODY),
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
+    now = 59_999;
+    expect(await store.claim('evt_1')).toBe(false);
 
-    const returned = await handler(request, reply);
-    expect(returned).toBe(reply);
-    expect(reply.statusCode).toBe(200);
-    expect(reply.payload).toEqual({ received: true });
-    expect(onCompleted).toHaveBeenCalledOnce();
-    expect((onCompleted.mock.calls[0] as [PaymentCompletedEvent])[0].data.id).toBe('pay_001');
+    now = 60_000;
+    expect(await store.claim('evt_1')).toBe(true);
   });
 
-  it('prefers request.rawBody over a parsed body', async () => {
-    const onCompleted = vi.fn();
-    const handler = createWebhookHandler.fastify({
-      secret: SECRET,
-      on: { 'payment.completed': onCompleted },
-    });
-    const { request, reply } = makeFastifyContext({
-      body: JSON.parse(PAYMENT_COMPLETED_BODY),
-      rawBody: PAYMENT_COMPLETED_BODY,
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(200);
-    expect(onCompleted).toHaveBeenCalledOnce();
+  it('allows a released ID to be claimed again', async () => {
+    const store = new MemoryWebhookEventStore();
+    expect(await store.claim('evt_1')).toBe(true);
+    await store.release('evt_1');
+    expect(await store.claim('evt_1')).toBe(true);
   });
 
-  it('accepts a string body', async () => {
-    const handler = createWebhookHandler.fastify({ secret: SECRET, on: {} });
-    const { request, reply } = makeFastifyContext({
-      body: PAYMENT_COMPLETED_BODY,
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(200);
-  });
-
-  it('returns 400 with a clear error when the raw body is unavailable', async () => {
-    const onCompleted = vi.fn();
-    const handler = createWebhookHandler.fastify({
-      secret: SECRET,
-      on: { 'payment.completed': onCompleted },
-    });
-    const { request, reply } = makeFastifyContext({
-      body: JSON.parse(PAYMENT_COMPLETED_BODY),
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(400);
-    expect((reply.payload as { error: string }).error).toMatch(/Raw body unavailable/);
-    expect(onCompleted).not.toHaveBeenCalled();
-  });
-
-  it('returns 400 when the signature header is missing', async () => {
-    const handler = createWebhookHandler.fastify({ secret: SECRET, on: {} });
-    const { request, reply } = makeFastifyContext({ body: Buffer.from(PAYMENT_COMPLETED_BODY) });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(400);
-    expect(reply.payload).toEqual({ error: 'Invalid webhook signature.' });
-  });
-
-  it('returns 400 when the signature is wrong', async () => {
-    const handler = createWebhookHandler.fastify({ secret: SECRET, on: {} });
-    const { request, reply } = makeFastifyContext({
-      body: Buffer.from(PAYMENT_COMPLETED_BODY),
-      signature: sign(PAYMENT_COMPLETED_BODY, 'wrong'),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(400);
-    expect(reply.payload).toEqual({ error: 'Invalid webhook signature.' });
-  });
-
-  it('uses the first value when the signature header is repeated', async () => {
-    const handler = createWebhookHandler.fastify({ secret: SECRET, on: {} });
-    const { request, reply } = makeFastifyContext({
-      body: Buffer.from(PAYMENT_COMPLETED_BODY),
-      signature: [sign(PAYMENT_COMPLETED_BODY), 'ignored'],
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(200);
-  });
-
-  it('returns 500 with a generic body and calls onError when the handler throws', async () => {
-    const onError = vi.fn();
-    const handler = createWebhookHandler.fastify({
-      secret: SECRET,
-      on: {
-        'payment.completed': async () => {
-          throw new Error('oops');
-        },
-      },
-      onError,
-    });
-    const { request, reply } = makeFastifyContext({
-      body: Buffer.from(PAYMENT_COMPLETED_BODY),
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(500);
-    expect(reply.payload).toEqual({ error: 'Internal server error.' });
-    expect(onError).toHaveBeenCalledOnce();
-  });
-
-  it('calls onUnhandled when no handler is registered', async () => {
-    const onUnhandled = vi.fn();
-    const handler = createWebhookHandler.fastify({ secret: SECRET, on: {}, onUnhandled });
-    const { request, reply } = makeFastifyContext({
-      body: Buffer.from(PAYMENT_COMPLETED_BODY),
-      signature: sign(PAYMENT_COMPLETED_BODY),
-    });
-
-    await handler(request, reply);
-    expect(reply.statusCode).toBe(200);
-    expect(onUnhandled).toHaveBeenCalledOnce();
+  it('rejects a non-positive ttl', () => {
+    expect(() => new MemoryWebhookEventStore({ ttl: 0 })).toThrow(RangeError);
   });
 });
 
